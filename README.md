@@ -27,10 +27,33 @@ therefore makes a private copy of the selected Discord app under:
 ~/Library/Application Support/Discord Drover/Managed/
 ```
 
-It ad-hoc signs that copy, clears inherited download-quarantine metadata from
-that generated local copy, and launches it with `libdrover.dylib` inserted.
-The Discord installation in `/Applications` is never modified. When the
-original Discord version changes, the private copy is rebuilt automatically.
+It re-signs that copy with your own code-signing certificate, clears inherited
+download-quarantine metadata from that generated local copy, and launches it
+with `libdrover.dylib` inserted. The Discord installation in `/Applications`
+is never modified. When the original Discord version (or your certificate)
+changes, the private copy is rebuilt automatically.
+
+The copy keeps its own Discord data under
+`~/Library/Application Support/Discord Drover/UserData/`, because macOS blocks
+a re-signed app from the stock Discord data folder. Log in to Discord once
+inside the Drover-launched copy.
+
+### Signing certificate (required on macOS 27)
+
+macOS 27 refuses to open an ad-hoc signed Discord copy ("Discord Not Opened")
+and its renderer crashes, so Discord Drover signs the copy with a certificate
+from your Keychain. A free Apple ID is enough:
+
+1. Open Xcode, then **Settings > Accounts** and sign in with any Apple ID.
+2. Select the account, click **Manage Certificates**, then **+ > Apple
+   Development**.
+3. Click **Prepare and Launch Discord** again. If macOS asks whether
+   `codesign` may use the key, enter your Mac password and choose
+   **Always Allow**.
+
+Discord Drover picks the first "Apple Development", "Developer ID
+Application" or "Apple Distribution" identity it finds
+(`security find-identity -v -p codesigning`).
 
 Because of this macOS design, start Discord with **Prepare and Launch Discord**
 in Discord Drover whenever the shim should be active.
@@ -117,6 +140,8 @@ path.
 3. Select Direct, HTTP, or SOCKS5 mode and fill proxy details if needed.
 4. Optionally import a `drover-packet.bin` file.
 5. Click **Prepare and Launch Discord**.
+6. Allow microphone access for **Discord Drover** when macOS asks. macOS
+   attributes the launched Discord's microphone use to Discord Drover.
 
 Configuration and the optional packet are stored at:
 

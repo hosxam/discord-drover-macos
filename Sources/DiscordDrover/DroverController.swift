@@ -298,18 +298,21 @@ enum DroverRuntime {
         let installedShim = supportDirectory.appendingPathComponent("libdrover.dylib")
         try? fileManager.removeItem(at: installedShim)
         try fileManager.copyItem(at: bundledShim, to: installedShim)
+        let identity = try signingIdentity()
+        try signShim(installedShim, identity: identity)
 
         let managedRoot = supportDirectory.appendingPathComponent("Managed", isDirectory: true)
         try fileManager.createDirectory(at: managedRoot, withIntermediateDirectories: true)
         let managedApplication = managedRoot.appendingPathComponent(sourceApplication.lastPathComponent, isDirectory: true)
         let marker = managedRoot.appendingPathComponent(sourceApplication.lastPathComponent + ".source-version")
-        let sourceVersion = versionMarker(for: sourceApplication)
+        // The marker includes the signing identity so a changed certificate re-prepares the copy.
+        let sourceVersion = versionMarker(for: sourceApplication) + "|\(identity)"
         let installedVersion = try? String(contentsOf: marker, encoding: .utf8)
 
         if installedVersion != sourceVersion || !fileManager.fileExists(atPath: managedApplication.path) {
             try? fileManager.removeItem(at: managedApplication)
             try fileManager.copyItem(at: sourceApplication, to: managedApplication)
-            try resignForInjection(managedApplication)
+            try resignForInjection(managedApplication, identity: identity)
             try sourceVersion.write(to: marker, atomically: true, encoding: .utf8)
         }
         try clearQuarantine(from: managedApplication)
@@ -328,6 +331,12 @@ enum DroverRuntime {
         var environment = ProcessInfo.processInfo.environment
         environment["DYLD_INSERT_LIBRARIES"] = installedShim.path
         environment["DROVER_CONFIG_DIR"] = supportDirectory.path
+        // macOS blocks a re-signed copy from the stock Discord data folder
+        // ("Operation not permitted" on ~/Library/Application Support/discord), and
+        // Discord then quits as a "secondary instance". Give the copy its own folder.
+        let userData = supportDirectory.appendingPathComponent("UserData", isDirectory: true)
+        try fileManager.createDirectory(at: userData, withIntermediateDirectories: true)
+        environment["DISCORD_USER_DATA_DIR"] = userData.path
         if let proxy = settings.environmentProxy {
             environment["http_proxy"] = proxy
             environment["https_proxy"] = proxy
@@ -392,19 +401,105 @@ enum DroverRuntime {
         return "\(shortVersion)|\(build)|\(modified)"
     }
 
-    private static func resignForInjection(_ application: URL) throws {
+    /// Entitlements Discord needs to run (JIT for V8, microphone, camera), plus the two
+    /// that let the Drover shim load. Restricted entitlements such as keychain groups
+    /// are left out because they require Discord's own provisioning profile.
+    private static let injectionEntitlements = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+        <key>com.apple.security.cs.allow-jit</key><true/>
+        <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+        <key>com.apple.security.cs.disable-library-validation</key><true/>
+        <key>com.apple.security.cs.allow-dyld-environment-variables</key><true/>
+        <key>com.apple.security.device.audio-input</key><true/>
+        <key>com.apple.security.device.camera</key><true/>
+    </dict></plist>
+    """
+
+    /// macOS 27 refuses to open, or crashes the renderer of, an ad-hoc signed Discord
+    /// copy, so the copy is signed with the user's own certificate. A free Apple
+    /// Developer account is enough to get an "Apple Development" certificate.
+    static func signingIdentity() throws -> String {
+        let output = try runTool("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
+        let identities = output.split(separator: "\n").compactMap { line -> (hash: String, name: String)? in
+            let parts = line.split(separator: "\"", omittingEmptySubsequences: false)
+            guard parts.count >= 2,
+                  let hash = parts[0].split(separator: " ").last(where: { $0.count == 40 }) else {
+                return nil
+            }
+            return (String(hash), String(parts[1]))
+        }
+        for prefix in ["Apple Development:", "Developer ID Application:", "Apple Distribution:"] {
+            if let match = identities.first(where: { $0.name.hasPrefix(prefix) }) {
+                return match.hash
+            }
+        }
+        throw DroverError.message(
+            "No code-signing certificate was found. macOS 27 does not run an ad-hoc signed Discord copy. " +
+            "Sign in to Xcode (Settings > Accounts) with any Apple ID and click Manage Certificates > + > " +
+            "Apple Development, then try again. The free account is enough."
+        )
+    }
+
+    private static func resignForInjection(_ application: URL, identity: String) throws {
+        let entitlements = supportDirectory.appendingPathComponent("entitlements.plist")
+        try injectionEntitlements.write(to: entitlements, atomically: true, encoding: .utf8)
+
+        func sign(_ url: URL, withEntitlements: Bool) throws {
+            var arguments = ["--force", "--sign", identity, "--timestamp=none"]
+            if withEntitlements {
+                arguments += ["--entitlements", entitlements.path]
+            }
+            do {
+                _ = try runTool("/usr/bin/codesign", arguments + [url.path])
+            } catch DroverError.message(let detail) {
+                throw DroverError.message("Could not prepare Discord for the Drover shim: \(detail)")
+            }
+        }
+
+        // Sign from the inside out: loose code, then frameworks, then helper apps, then the app.
+        let frameworks = application.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        let fileManager = FileManager.default
+        if let walker = fileManager.enumerator(at: frameworks, includingPropertiesForKeys: [.isSymbolicLinkKey]) {
+            for case let url as URL in walker
+            where ["dylib", "so", "node"].contains(url.pathExtension)
+                && (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true {
+                try sign(url, withEntitlements: false)
+            }
+        }
+        let bundles = (try? fileManager.contentsOfDirectory(at: frameworks, includingPropertiesForKeys: nil)) ?? []
+        for framework in bundles where framework.pathExtension == "framework" {
+            try sign(framework, withEntitlements: false)
+        }
+        for helper in bundles where helper.pathExtension == "app" {
+            try sign(helper, withEntitlements: true)
+        }
+        try sign(application, withEntitlements: true)
+    }
+
+    static func signShim(_ shim: URL, identity: String) throws {
+        _ = try runTool("/usr/bin/codesign", ["--force", "--sign", identity, "--timestamp=none", shim.path])
+    }
+
+    @discardableResult
+    private static func runTool(_ path: String, _ arguments: [String]) throws -> String {
         let process = Process()
+        let outputPipe = Pipe()
         let errorPipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        process.arguments = ["--force", "--deep", "--sign", "-", "--timestamp=none", application.path]
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.standardOutput = outputPipe
         process.standardError = errorPipe
         try process.run()
+        let output = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        let error = errorPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let detail = String(data: data, encoding: .utf8) ?? "codesign failed."
-            throw DroverError.message("Could not prepare Discord for the Drover shim: \(detail)")
+            let detail = String(data: error, encoding: .utf8) ?? "\(path) failed."
+            throw DroverError.message(detail.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        return String(data: output, encoding: .utf8) ?? ""
     }
 
     private static func clearQuarantine(from application: URL) throws {

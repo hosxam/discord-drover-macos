@@ -24,6 +24,10 @@
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Discord, started by Discord Drover, uses the microphone for voice chat.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Discord, started by Discord Drover, uses the camera for video calls.</string>
 </dict>
 </plist>
 
